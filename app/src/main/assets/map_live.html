@@ -1,0 +1,331 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TrailVision Live Map</title>
+
+  <link href="maplibre-gl.css" rel="stylesheet" />
+  <link rel="stylesheet" href="leaflet.css" />
+
+  <style>
+    html, body, #map {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      background: #0f172a;
+    }
+    .dot-marker {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 2px solid #ffffff;
+      box-shadow: 0 0 0 1px rgba(0,0,0,0.25);
+    }
+    .track-line {
+      stroke-width: 4;
+      stroke-opacity: 0.9;
+    }
+    #statusOverlay {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      background: rgba(0,0,0,0.6);
+      color: #fff;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 12px;
+      max-width: 90%;
+      z-index: 9999;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+<div id="statusOverlay">Initializing map...</div>
+
+<script src="maplibre-gl.js"></script>
+<script src="leaflet.js"></script>
+
+<script>
+  window.onload = function () {
+
+    // 🔥 DEBUG GLOBAL
+    window.onerror = function(message, source, lineno) {
+      notifyStatus("error", "JS ERROR: " + message + " @line " + lineno);
+    };
+
+    function notifyStatus(state, message) {
+      if (window.TrailVisionBridge && window.TrailVisionBridge.onMapStatus) {
+        window.TrailVisionBridge.onMapStatus(String(state||""), String(message||""));
+      } else {
+        console.log("STATUS", state, message);
+      }
+      try {
+        var el = document.getElementById('statusOverlay');
+        if (el) el.textContent = (state||'') + ': ' + (message||'');
+      } catch (e) { /**/ }
+    }
+
+    function notifyPegman(lat, lng) {
+      if (window.TrailVisionBridge && window.TrailVisionBridge.onPegmanMoved) {
+        window.TrailVisionBridge.onPegmanMoved(String(lat), String(lng));
+      } else {
+        console.log("PEGMAN", lat, lng);
+      }
+    }
+
+    // 🔍 DEBUG LIBRARII
+    notifyStatus("debug", "MapLibre=" + (typeof maplibregl !== "undefined") + " | Leaflet=" + (typeof L !== "undefined"));
+
+    const params = new URLSearchParams(window.location.search);
+    // FALLBACK KEY: folosește cheia furnizată dacă BuildConfig nu a transmis-o (doar pentru test)
+    const apiKey = params.get("apiKey") || "d5c527bed47d41c789713f3077a0688d";
+
+    if (!apiKey) {
+      notifyStatus("error", "API key lipseste");
+      return;
+    }
+
+    const rasterTiles = "https://maps.geoapify.com/v1/tile/osm-liberty/{z}/{x}/{y}.png?apiKey=" + encodeURIComponent(apiKey);
+    const rasterTiles2x = "https://maps.geoapify.com/v1/tile/osm-liberty/{z}/{x}/{y}@2x.png?apiKey=" + encodeURIComponent(apiKey);
+
+    let map = null;
+    let mapEngine = null;
+    let userMarker = null;
+    let pegmanMarker = null;
+    let pendingTrackPayload = null;
+    let pendingCenter = null;
+    let firstCenterDone = false;
+    let leafletTrackLayerGroup = null; // pentru Leaflet
+
+    function supportsWebGl() {
+      try {
+        const canvas = document.createElement("canvas");
+        return !!(canvas.getContext("webgl") || canvas.getContext("experimental-webgl"));
+      } catch (e) { return false; }
+    }
+
+    function initMapLibre() {
+      mapEngine = "maplibre";
+
+      const styleUrl = "https://maps.geoapify.com/v1/styles/osm-liberty/style.json?apiKey=" + encodeURIComponent(apiKey);
+
+      map = new maplibregl.Map({
+        container: "map",
+        style: styleUrl,
+        center: [26.1025, 44.4268],
+        zoom: 15
+      });
+
+      map.on("idle", () => {
+        notifyStatus("loaded", "Harta incarcata (idle)");
+      });
+      map.on("load", () => {
+        notifyStatus("loaded", "MapLibre OK");
+        // add navigation control
+        try { map.addControl(new maplibregl.NavigationControl()); } catch (e) { /**/ }
+
+        // Setup source & layer for tracks (initially empty)
+        if (!map.getSource("tracks")) {
+          map.addSource("tracks", { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+          map.addLayer({
+            id: "tracks-layer",
+            type: "line",
+            source: "tracks",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-width": 4, "line-color": ["case", ["==", ["get", "kind"], "active"], "#f97316", "#60a5fa"] }
+          });
+        }
+        applyPendingTracks();
+        applyPendingCenter();
+      });
+
+      map.on("error", (e) => {
+        console.warn("MapLibre error", e);
+        notifyStatus("error", "MapLibre failed → fallback");
+        try { map.remove(); } catch (ex) {}
+        initLeaflet();
+      });
+
+      userMarker = new maplibregl.Marker().setLngLat([26,44]).addTo(map);
+      pegmanMarker = new maplibregl.Marker({ draggable:true }).setLngLat([26,44]).addTo(map);
+
+      pegmanMarker.on("dragend", () => {
+        const p = pegmanMarker.getLngLat();
+        notifyPegman(p.lat, p.lng);
+      });
+    }
+
+    function markerIcon(color) {
+      return L.divIcon({
+        html: '<div class="dot-marker" style="background:'+color+';"></div>',
+        iconSize: [18,18],
+        iconAnchor: [9,9]
+      });
+    }
+
+    function initLeaflet() {
+      if (!window.L) {
+        notifyStatus("error", "Leaflet lipseste");
+        return;
+      }
+
+      mapEngine = "leaflet";
+
+      // Create Leaflet map
+      map = L.map("map").setView([44.4268, 26.1025], 15);
+
+      const isRetina = (window.devicePixelRatio && window.devicePixelRatio > 1);
+      const tileUrl = isRetina ? rasterTiles2x : rasterTiles;
+      L.tileLayer(tileUrl, {
+        maxZoom: 20,
+        attribution: 'Powered by <a href="https://www.geoapify.com/">Geoapify</a> | <a href="http://openmaptiles.org/">© OpenMapTiles</a> | <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>'
+      }).addTo(map);
+
+      userMarker = L.marker([44,26], { icon: markerIcon("#10b981") }).addTo(map);
+      pegmanMarker = L.marker([44,26], { icon: markerIcon("#f59e0b"), draggable:true }).addTo(map);
+
+      pegmanMarker.on("dragend", () => {
+        const p = pegmanMarker.getLatLng();
+        notifyPegman(p.lat, p.lng);
+      });
+
+      leafletTrackLayerGroup = L.layerGroup().addTo(map);
+
+      notifyStatus("loaded", "Leaflet fallback OK");
+      applyPendingTracks();
+      applyPendingCenter();
+    }
+
+    // Aplica tracks (daca exista) pentru ambele motoare
+    function applyPendingTracks() {
+      if (!pendingTrackPayload || !map) return;
+      let payload;
+      try {
+        payload = typeof pendingTrackPayload === "string" ? JSON.parse(pendingTrackPayload) : pendingTrackPayload;
+      } catch (e) {
+        console.warn("Failed to parse track payload", e);
+        return;
+      }
+
+      if (mapEngine === "maplibre") {
+        if (map.getSource && map.getSource("tracks")) {
+          map.getSource("tracks").setData(payload);
+        } else if (map.addSource) {
+          map.addSource("tracks", { type: "geojson", data: payload });
+          map.addLayer({
+            id: "tracks-layer",
+            type: "line",
+            source: "tracks",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-width": 4, "line-color": ["case", ["==", ["get", "kind"], "active"], "#f97316", "#60a5fa"] }
+          });
+        }
+      } else if (mapEngine === "leaflet") {
+        // clear previous
+        if (leafletTrackLayerGroup) {
+          leafletTrackLayerGroup.clearLayers();
+        } else {
+          leafletTrackLayerGroup = L.layerGroup().addTo(map);
+        }
+
+        (payload.features || []).forEach(feature => {
+          if (!feature.geometry || feature.geometry.type !== "LineString") return;
+          const coords = feature.geometry.coordinates.map(c => [c[1], c[0]]);
+          const kind = feature.properties && feature.properties.kind;
+          const color = kind === "active" ? "#f97316" : "#60a5fa";
+          L.polyline(coords, { color, weight: 4, opacity: 0.9 }).addTo(leafletTrackLayerGroup);
+        });
+      }
+    }
+
+    function applyPendingCenter() {
+      if (!pendingCenter || !map) return;
+      const lat = pendingCenter.lat;
+      const lng = pendingCenter.lng;
+      if (mapEngine === "maplibre") {
+        try {
+          map.jumpTo({ center: [lng, lat], zoom: 16 });
+          firstCenterDone = true;
+        } catch (e) { console.warn('applyPendingCenter maplibre failed', e); }
+      } else if (mapEngine === "leaflet") {
+        try {
+          map.setView([lat, lng], 16);
+          firstCenterDone = true;
+        } catch (e) { console.warn('applyPendingCenter leaflet failed', e); }
+      }
+      pendingCenter = null;
+    }
+
+    // 🚀 INIT
+    if (typeof maplibregl !== "undefined" && supportsWebGl()) {
+      notifyStatus("debug", "Initializing MapLibre (WebGL)");
+      initMapLibre();
+    } else {
+      notifyStatus("debug", "Fallback Leaflet (no WebGL)");
+      initLeaflet();
+    }
+
+    // 🔗 BRIDGE
+    window.TrailVisionMap = {
+      setUserLocation(lat, lng, center) {
+        if (!map || !userMarker) return;
+
+        if (mapEngine === "maplibre") {
+          userMarker.setLngLat([lng, lat]);
+          if (!firstCenterDone || center) {
+            map.jumpTo({ center:[lng,lat], zoom:16 });
+            firstCenterDone = true;
+          }
+        } else if (mapEngine === "leaflet") {
+          userMarker.setLatLng([lat,lng]);
+          if (!firstCenterDone || center) {
+            map.setView([lat,lng], 16);
+            firstCenterDone = true;
+          }
+        }
+      },
+
+      setPegman(lat, lng) {
+        if (!pegmanMarker) return;
+        if (mapEngine === "maplibre") {
+          pegmanMarker.setLngLat([lng, lat]);
+        } else if (mapEngine === "leaflet") {
+          pegmanMarker.setLatLng([lat,lng]);
+        }
+      },
+
+      centerOnUser(lat, lng) {
+        // If map isn't ready yet, store pending center and apply after init
+        if (!map) {
+          pendingCenter = { lat: Number(lat), lng: Number(lng) };
+          return;
+        }
+        if (mapEngine === "maplibre") {
+          try {
+            map.jumpTo({ center:[lng,lat], zoom:16 });
+            firstCenterDone = true;
+          } catch (e) { console.warn('centerOnUser maplibre failed', e); }
+        } else if (mapEngine === "leaflet") {
+          try {
+            map.setView([lat,lng], 16);
+            firstCenterDone = true;
+          } catch (e) { console.warn('centerOnUser leaflet failed', e); }
+        }
+      },
+
+      setTracks(payload) {
+        pendingTrackPayload = payload;
+        try {
+          applyPendingTracks();
+        } catch (e) { console.warn(e); }
+      }
+    };
+
+  };
+</script>
+
+</body>
+</html>
